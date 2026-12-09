@@ -1,8 +1,10 @@
 import io
 import os
+import json
 import time
 import threading
-from typing import List, Optional, Literal
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Literal
 
 import boto3
 import numpy as np
@@ -14,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from fundamentals import get_company_fundamentals, run_fundamental_screen
 
-app = FastAPI(title="My Screener 15-Year Backtest & Fundamentals Engine", version="3.1.0")
+app = FastAPI(title="My Screener 15-Year Backtest & Fundamentals Engine", version="3.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -537,6 +539,10 @@ class FundamentalScreenRequest(BaseModel):
     query: str
 
 
+class TradeBookSaveRequest(BaseModel):
+    rows: List[Dict[str, Any]] = Field(default_factory=list)
+
+
 RANGE_MONTHS = {"3m": 3, "6m": 6, "9m": 9, "1y": 12, "5y": 60, "10y": 120, "15y": 180}
 
 
@@ -553,6 +559,69 @@ def health():
 def refresh_market(market: Literal["america", "india"]):
     data = load_market_data(market, force=True)
     return {"status": "refreshed", "market": market, "as_of": data["as_of"], "universe_count": data["universe_count"]}
+
+
+# ---------------------------------------------------------
+# Server-Side TradeBook Storage (Cloudflare R2 + Backup)
+# ---------------------------------------------------------
+
+@app.get("/api/tradebook/{market}")
+def get_tradebook(market: str):
+    mkt = "india" if market.lower() in ("india", "in") else "us"
+    key = f"tradebook/{mkt}.json"
+    if LOCAL_DATA_DIR:
+        path = os.path.join(LOCAL_DATA_DIR, f"tradebook_{mkt}.json")
+        if not os.path.exists(path):
+            return {"market": mkt, "rows": [], "updated_at": None}
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    try:
+        s3 = get_r2_client()
+        obj = s3.get_object(Bucket=R2_BUCKET_NAME, Key=key)
+        return json.loads(obj["Body"].read().decode("utf-8"))
+    except Exception:
+        return {"market": mkt, "rows": [], "updated_at": None}
+
+
+@app.post("/api/tradebook/{market}")
+def save_tradebook(market: str, req: TradeBookSaveRequest):
+    mkt = "india" if market.lower() in ("india", "in") else "us"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    payload = {"market": mkt, "rows": req.rows, "updated_at": now_iso}
+
+    if LOCAL_DATA_DIR:
+        os.makedirs(LOCAL_DATA_DIR, exist_ok=True)
+        path = os.path.join(LOCAL_DATA_DIR, f"tradebook_{mkt}.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        return {"status": "saved", "market": mkt, "count": len(req.rows), "updated_at": now_iso}
+
+    key = f"tradebook/{mkt}.json"
+    backup_key = f"tradebook/{mkt}_backup.json"
+    try:
+        s3 = get_r2_client()
+        # Keep a rolling backup of the previous version before overwriting
+        if len(req.rows) > 0:
+            try:
+                old_obj = s3.get_object(Bucket=R2_BUCKET_NAME, Key=key)
+                s3.put_object(
+                    Bucket=R2_BUCKET_NAME,
+                    Key=backup_key,
+                    Body=old_obj["Body"].read(),
+                    ContentType="application/json",
+                )
+            except Exception:
+                pass
+
+        s3.put_object(
+            Bucket=R2_BUCKET_NAME,
+            Key=key,
+            Body=json.dumps(payload).encode("utf-8"),
+            ContentType="application/json",
+        )
+        return {"status": "saved", "market": mkt, "count": len(req.rows), "updated_at": now_iso}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to save tradebook to R2: {exc}")
 
 
 @app.get("/api/company/{market}/{symbol}")
